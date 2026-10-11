@@ -25,6 +25,30 @@ On first launch, grant **Accessibility** access (System Settings → Privacy & S
 
 The app is ad-hoc signed. If you rebuild it, macOS may reset the Accessibility permission, so toggle it off and on again.
 
+## Philips Hue icon
+
+Perch can show a lightbulb for the Hue lights on your network: filled while
+something is lit, outlined when the house is dark.
+
+- **Click:** turns everything off, or puts it all back on
+- **Right-click:** a row per room or zone to switch on its own, and a **Scenes**
+  submenu grouped by room
+
+To set it up, right-click empty menu bar space and choose **Connect Hue
+Bridge…**, press the round button on top of the bridge when asked, and the
+lightbulb appears. Perch finds the bridge through Hue's own discovery lookup —
+the one request it ever makes to the internet — and offers to take the address
+by hand if that comes back empty, so you can skip the lookup entirely. The
+address and key land in `~/.perch/hue.json`, readable only by you. **Disconnect
+Hue Bridge** in the same menu forgets them and takes the icon back out of the bar.
+
+Perch talks to the bridge over the local CLIP v2 API and asks it for the
+lights' state every ten seconds, so the icon keeps up with the Hue app and
+wall switches. The bridge's certificate is signed by Signify rather than by
+anyone this Mac trusts, so Perch accepts it for private network addresses only;
+the discovery lookup is still verified normally. macOS may ask to let Perch
+talk to devices on your local network the first time.
+
 ## Claude Code status icon
 
 ![Working, done, needs you](icon-preview.gif)

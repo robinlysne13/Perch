@@ -11,8 +11,9 @@ import ApplicationServices
 import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    // Created first so it sits to the right of the divider and never gets hidden.
+    // Created first so they sit to the right of the divider and don't get hidden.
     private let claude = ClaudeStatus()
+    private let hue = HueStatus()
     private let divider = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
     private let collapsedLength: CGFloat = 10_000
@@ -158,6 +159,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
 
+        let hueItem = NSMenuItem(title: hue.isConnected ? "Disconnect Hue Bridge" : "Connect Hue Bridge…",
+                                 action: #selector(toggleHue), keyEquivalent: "")
+        hueItem.target = self
+        menu.addItem(hueItem)
+
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Perch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
@@ -177,6 +183,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }
+    }
+
+    @objc private func toggleHue() {
+        hue.isConnected ? hue.disconnect() : hue.connect()
     }
 
     // MARK: - Helpers
@@ -462,6 +472,420 @@ final class ClaudeStatus: NSObject, NSMenuDelegate {
         let image = NSImage(systemSymbolName: name, accessibilityDescription: "Claude status")?.withSymbolConfiguration(config)
         image?.isTemplate = color == nil
         return image
+    }
+}
+
+// MARK: - Philips Hue
+
+// A lightbulb in the bar for the Hue lights on this network: filled while
+// something is lit, outlined when the house is dark. Left-click turns
+// everything off, or puts it all back on; right-click lists the rooms and
+// their scenes. The icon only shows up once a bridge is paired — connect one
+// from the right-click settings menu — and ~/.perch/hue.json remembers it.
+final class HueStatus: NSObject, NSMenuDelegate {
+    private struct Config: Codable {
+        let bridge: String   // the bridge's address on this network
+        let key: String      // the application key pairing handed back
+    }
+
+    // A room or zone. Hue switches every light in one through a single
+    // grouped_light resource, so that one id is all it takes to turn it on.
+    private struct Group {
+        let id: String
+        let name: String
+        let light: String
+        let isOn: Bool
+    }
+
+    private struct Scene {
+        let id: String
+        let name: String
+        let group: String    // the room or zone it belongs to
+    }
+
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".perch/hue.json")
+    private let session = URLSession(configuration: .ephemeral, delegate: HueTrust(), delegateQueue: nil)
+    private let defaults = UserDefaults.standard
+    private let positionKey = "NSStatusItem Preferred Position PerchHue"
+
+    private var config: Config?
+    private var groups: [Group] = []
+    private var scenes: [Scene] = []
+    private var homeLight: String?        // the grouped_light covering the whole house
+    private var shown: Look?              // what the icon is currently drawing
+
+    private enum Look { case on, off, unreachable }
+
+    var isConnected: Bool { config != nil }
+
+    override init() {
+        super.init()
+        item.autosaveName = "PerchHue"
+        item.button?.target = self
+        item.button?.action = #selector(clicked)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        config = loadConfig()
+        item.isVisible = isConnected
+        render(.off)
+        if isConnected { loadRooms() }
+        // Lights get switched from phones and wall switches too, so the icon
+        // only stays honest by asking the bridge again every so often.
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.refresh() }
+        refresh()
+    }
+
+    // MARK: - Pairing
+
+    // Called from the settings menu. Finds a bridge, waits for the user to
+    // press its button, then stores the key it hands back.
+    func connect() {
+        discover { [weak self] found in
+            guard let self else { return }
+            self.pair(with: found ?? self.askForAddress() ?? "")
+        }
+    }
+
+    func disconnect() {
+        config = nil
+        try? FileManager.default.removeItem(at: file)
+        groups = []
+        scenes = []
+        homeLight = nil
+        shown = nil
+        item.isVisible = false
+    }
+
+    // Signify's own lookup: it answers with the bridges sharing this network's
+    // public address. One request, only while pairing — after that Perch talks
+    // to nothing but the bridge itself. Typing the address by hand skips it.
+    private func discover(then handler: @escaping (String?) -> Void) {
+        guard let url = URL(string: "https://discovery.meethue.com") else { return handler(nil) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        session.dataTask(with: request) { data, _, _ in
+            let rows = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]]
+            DispatchQueue.main.async { handler(rows?.first?["internalipaddress"] as? String) }
+        }.resume()
+    }
+
+    private func askForAddress() -> String? {
+        let alert = NSAlert()
+        alert.messageText = "Which Hue Bridge?"
+        alert.informativeText = "Perch couldn't find a bridge by itself. Its address is in the Hue app under Settings → My Hue System → your bridge."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.placeholderString = "192.168.1.2"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let typed = field.stringValue.trimmingCharacters(in: .whitespaces)
+        return typed.isEmpty ? nil : typed
+    }
+
+    // The bridge only hands out a key while its button has just been pressed,
+    // so ask first and post after.
+    private func pair(with address: String) {
+        guard !address.isEmpty, let url = URL(string: "https://\(address)/api") else { return }
+
+        let ask = NSAlert()
+        ask.messageText = "Press the button on your Hue Bridge"
+        ask.informativeText = "Found a bridge at \(address). Press the big round button on top of it, then click Pair."
+        ask.addButton(withTitle: "Pair")
+        ask.addButton(withTitle: "Cancel")
+        guard ask.runModal() == .alertFirstButtonReturn else { return }
+
+        // Hue caps devicetype at 40 characters and shows it in the Hue app's
+        // list of connected apps, so name the Mac it's running on.
+        let mac = Host.current().localizedName ?? "Mac"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["devicetype": String("perch#\(mac)".prefix(40))])
+        request.timeoutInterval = 10
+
+        session.dataTask(with: request) { [weak self] data, _, error in
+            let reply = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]])?.first
+            let key = (reply?["success"] as? [String: Any])?["username"] as? String
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let key else {
+                    let why = (reply?["error"] as? [String: Any])?["description"] as? String
+                    self.report("Couldn't pair with the bridge", why ?? error?.localizedDescription ?? "The bridge didn't answer.")
+                    return
+                }
+                self.save(Config(bridge: address, key: key))
+                self.appear()
+                self.loadRooms()
+                self.refresh()
+            }
+        }.resume()
+    }
+
+    // macOS puts a status item that has just joined the bar at the left end,
+    // which is the side the divider hides — so a freshly paired icon would
+    // look like it never arrived. Nudge it to the right of the divider once.
+    // Drag it back over afterwards and it stays there.
+    private func appear() {
+        let dividerKey = "NSStatusItem Preferred Position PerchDivider"
+        if defaults.object(forKey: dividerKey) != nil {
+            let divider = defaults.double(forKey: dividerKey)
+            let mine = defaults.object(forKey: positionKey) != nil ? defaults.double(forKey: positionKey) : Double.infinity
+            if mine >= divider { defaults.set(max(divider - 24, 1), forKey: positionKey) }
+        }
+        item.isVisible = true
+    }
+
+    private func loadConfig() -> Config? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder().decode(Config.self, from: data)
+    }
+
+    private func save(_ config: Config) {
+        self.config = config
+        let folder = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(config) else { return }
+        try? data.write(to: file, options: [.atomic])
+        // The key switches every light in the house, so keep it to this user.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    // MARK: - Reading the bridge
+
+    // The on/off state of every room, which is all the icon needs. One request,
+    // because grouped_light reports them all at once.
+    private func refresh() {
+        guard isConnected else { return }
+        get("/clip/v2/resource/grouped_light") { [weak self] json in
+            guard let self else { return }
+            var on: [String: Bool] = [:]
+            for row in Self.rows(json) {
+                guard let id = row["id"] as? String else { continue }
+                on[id] = ((row["on"] as? [String: Any])?["on"] as? Bool) ?? false
+            }
+            self.groups = self.groups.map {
+                Group(id: $0.id, name: $0.name, light: $0.light, isOn: on[$0.light] ?? false)
+            }
+            guard !on.isEmpty else { return self.render(.unreachable) }
+            self.render(on.values.contains(true) ? .on : .off)
+        }
+    }
+
+    // Room names and scenes, which change far more rarely than the lights do:
+    // read at launch, after pairing, and after each time the menu is used.
+    private func loadRooms() {
+        guard isConnected else { return }
+        get("/clip/v2/resource/bridge_home") { [weak self] json in
+            self?.homeLight = Self.groupedLight(of: Self.rows(json).first)
+        }
+        var places: [[String: Any]] = []
+        let done = DispatchGroup()
+        for path in ["/clip/v2/resource/room", "/clip/v2/resource/zone"] {
+            done.enter()
+            get(path) { json in
+                places += Self.rows(json)
+                done.leave()
+            }
+        }
+        done.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            let was = Dictionary(uniqueKeysWithValues: self.groups.map { ($0.light, $0.isOn) })
+            self.groups = places.compactMap { place in
+                guard let id = place["id"] as? String,
+                      let name = (place["metadata"] as? [String: Any])?["name"] as? String,
+                      let light = Self.groupedLight(of: place) else { return nil }
+                return Group(id: id, name: name, light: light, isOn: was[light] ?? false)
+            }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            self.refresh()
+        }
+        get("/clip/v2/resource/scene") { [weak self] json in
+            self?.scenes = Self.rows(json).compactMap { row in
+                guard let id = row["id"] as? String,
+                      let name = (row["metadata"] as? [String: Any])?["name"] as? String,
+                      let group = (row["group"] as? [String: Any])?["rid"] as? String else { return nil }
+                return Scene(id: id, name: name, group: group)
+            }
+        }
+    }
+
+    private static func rows(_ json: Any?) -> [[String: Any]] {
+        ((json as? [String: Any])?["data"] as? [[String: Any]]) ?? []
+    }
+
+    // A room, zone or bridge_home lists its services; the grouped_light among
+    // them is the one that switches all of its lights together.
+    private static func groupedLight(of place: [String: Any]?) -> String? {
+        let services = place?["services"] as? [[String: Any]] ?? []
+        return services.first { $0["rtype"] as? String == "grouped_light" }?["rid"] as? String
+    }
+
+    private func get(_ path: String, then handler: @escaping (Any?) -> Void) {
+        send("GET", path, body: nil, then: handler)
+    }
+
+    private func put(_ path: String, _ body: [String: Any]) {
+        send("PUT", path, body: body) { [weak self] _ in
+            // The bridge reports the new state a moment after it acts on it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.refresh() }
+        }
+    }
+
+    private func send(_ method: String, _ path: String, body: [String: Any]?, then handler: @escaping (Any?) -> Void) {
+        guard let config, let url = URL(string: "https://\(config.bridge)\(path)") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue(config.key, forHTTPHeaderField: "hue-application-key")
+        request.timeoutInterval = 5
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        session.dataTask(with: request) { data, _, _ in
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }
+            DispatchQueue.main.async { handler(json) }
+        }.resume()
+    }
+
+    // MARK: - Icon
+
+    private func render(_ look: Look) {
+        guard look != shown else { return }
+        shown = look
+        switch look {
+        case .on:
+            item.button?.image = symbol("lightbulb.fill")
+            item.button?.toolTip = "Lights are on — click to turn them off"
+        case .off:
+            item.button?.image = symbol("lightbulb")
+            item.button?.toolTip = "Lights are off — click to turn them on"
+        case .unreachable:
+            item.button?.image = symbol("lightbulb.slash")
+            item.button?.toolTip = "Perch can't reach the Hue Bridge"
+        }
+    }
+
+    private func symbol(_ name: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: "Hue lights")?.withSymbolConfiguration(config)
+        image?.isTemplate = true
+        return image
+    }
+
+    // MARK: - Clicks
+
+    @objc private func clicked() {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            showMenu()
+        } else {
+            toggleHouse()
+        }
+    }
+
+    // One click for the whole house: dark if anything is lit, lit if it's all
+    // dark. bridge_home gathers every light, so it takes one request.
+    private func toggleHouse() {
+        guard let homeLight else { return }
+        let anyOn = groups.contains { $0.isOn }
+        render(anyOn ? .off : .on)                // don't wait on the bridge to look right
+        put("/clip/v2/resource/grouped_light/\(homeLight)", ["on": ["on": !anyOn]])
+    }
+
+    private func showMenu() {
+        let menu = NSMenu()
+        menu.delegate = self
+
+        if groups.isEmpty {
+            let empty = NSMenuItem(title: "No rooms found", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        }
+        for (index, group) in groups.enumerated() {
+            let row = NSMenuItem(title: group.name, action: #selector(toggleGroup(_:)), keyEquivalent: "")
+            row.target = self
+            row.state = group.isOn ? .on : .off
+            row.tag = index
+            menu.addItem(row)
+        }
+
+        // Scenes live one level down: a house can have dozens, and their names
+        // ("Bright", "Relax") only mean something next to their room.
+        let withScenes = groups.filter { group in scenes.contains { $0.group == group.id } }
+        if !withScenes.isEmpty {
+            menu.addItem(.separator())
+            let scenesItem = NSMenuItem(title: "Scenes", action: nil, keyEquivalent: "")
+            let submenu = NSMenu()
+            for group in withScenes {
+                let roomItem = NSMenuItem(title: group.name, action: nil, keyEquivalent: "")
+                let roomMenu = NSMenu()
+                for scene in scenes where scene.group == group.id {
+                    let row = NSMenuItem(title: scene.name, action: #selector(recallScene(_:)), keyEquivalent: "")
+                    row.target = self
+                    row.representedObject = scene.id
+                    roomMenu.addItem(row)
+                }
+                roomItem.submenu = roomMenu
+                submenu.addItem(roomItem)
+            }
+            scenesItem.submenu = submenu
+            menu.addItem(scenesItem)
+        }
+
+        item.menu = menu
+        item.button?.performClick(nil)
+    }
+
+    @objc private func toggleGroup(_ sender: NSMenuItem) {
+        guard groups.indices.contains(sender.tag) else { return }
+        let group = groups[sender.tag]
+        put("/clip/v2/resource/grouped_light/\(group.light)", ["on": ["on": !group.isOn]])
+    }
+
+    @objc private func recallScene(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        put("/clip/v2/resource/scene/\(id)", ["recall": ["action": "active"]])
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        item.menu = nil        // put the left-click toggle back
+        loadRooms()            // so a room renamed or added shows up next time
+    }
+
+    private func report(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.runModal()
+    }
+}
+
+// The bridge serves HTTPS with a certificate signed by Signify's own root,
+// which this Mac doesn't trust, and it names itself by bridge id rather than by
+// address — so the handshake can't be checked the usual way. Perch accepts it
+// for private network addresses, where a bridge lives, and nowhere else: the
+// discovery lookup out on the internet is still verified properly.
+final class HueTrust: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust,
+              Self.isPrivate(challenge.protectionSpace.host) else {
+            return completionHandler(.performDefaultHandling, nil)
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
+    private static func isPrivate(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return false }
+        switch (parts[0], parts[1]) {
+        case (10, _), (127, _): return true
+        case (172, 16...31): return true
+        case (192, 168): return true
+        case (169, 254): return true
+        default: return false
+        }
     }
 }
 
