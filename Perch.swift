@@ -455,16 +455,49 @@ final class ClaudeStatus: NSObject, NSMenuDelegate {
         open(sender.representedObject as? Session)
     }
 
-    // Opening a folder Cursor already has open just brings that window forward.
+    // Handing Cursor a folder it already has open can still open a second
+    // window for it, so first look for the window showing that project and
+    // bring it forward. Only when there isn't one does the folder get opened.
     private func openInCursor(_ path: String) {
         guard let cursor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: cursorBundleID) else { return }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
-        if !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+        if raiseCursorWindow(for: path) {
+            // Activating a running Cursor brings forward the window just raised.
+            NSWorkspace.shared.openApplication(at: cursor, configuration: config)
+        } else if !path.isEmpty, FileManager.default.fileExists(atPath: path) {
             NSWorkspace.shared.open([URL(fileURLWithPath: path)], withApplicationAt: cursor, configuration: config)
         } else {
             NSWorkspace.shared.openApplication(at: cursor, configuration: config)
         }
+    }
+
+    // Cursor titles each window "<file> — <project folder>", so the project's
+    // window is the one whose title ends with the folder's name. Needs the
+    // Accessibility permission Perch already asks for.
+    private func raiseCursorWindow(for path: String) -> Bool {
+        guard !path.isEmpty, AXIsProcessTrusted(),
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: cursorBundleID).first
+        else { return false }
+        let name = (path as NSString).lastPathComponent
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
+                                            kAXWindowsAttribute as CFString, &value) == .success,
+              let windows = value as? [AXUIElement]
+        else { return false }
+        func title(_ window: AXUIElement) -> String {
+            var t: CFTypeRef?
+            AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &t)
+            return t as? String ?? ""
+        }
+        guard let window = windows.first(where: {
+            let t = title($0)
+            return t == name || t.hasSuffix(" — \(name)") || t.hasSuffix(" - \(name)")
+        }) else { return false }
+        AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        return true
     }
 
     private func clearDone() {
