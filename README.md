@@ -53,7 +53,7 @@ talk to devices on your local network the first time.
 
 ![Working, done, needs you](icon-preview.gif)
 
-Perch can also show a small icon while Claude Code works in Cursor: animated dots while it's working, a green ✓ when it's done, and an orange ! when it needs you. The icon disappears when there's nothing to report. Click it to jump to that project in Cursor (and clear the ✓). Right-click it to list every session and open any of them.
+Perch can also show a small icon while Claude Code works in Cursor: animated dots while it's working, a green ✓ when it's done, and an orange ! when it needs you. The icon disappears when there's nothing to report. Click it to jump to that project in Cursor; that clears the ✓, and a ! too, since you've gone to look. Right-click it to list every session and open any of them. A prompt nobody answers for half an hour drops out of the bar on its own, and comes back the moment the session does anything. Opening Perch while it's already running replaces the running copy rather than adding a second set of icons.
 
 Setup:
 

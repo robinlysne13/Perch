@@ -228,6 +228,8 @@ final class ClaudeStatus: NSObject, NSMenuDelegate {
     // How long a "working" session may go quiet before Perch stops believing
     // it; see refresh().
     private let workingStale: TimeInterval = 5 * 60
+    // How long an unanswered prompt keeps the icon on "!"; see refresh().
+    private let attentionStale: TimeInterval = 30 * 60
     private var sessions: [Session] = []
     private var shown: State?
     private var animation: Timer?
@@ -294,6 +296,14 @@ final class ClaudeStatus: NSObject, NSMenuDelegate {
             // every tool call, so a long silence means it stopped. If it was
             // only a slow tool call, the next one brings the icon straight back.
             if state == .working, quiet > workingStale { return nil }
+            // A prompt nobody answers — a question left behind when the
+            // conversation moved on, a permission dialog in a tab that was
+            // closed — leaves a file saying "attention" for as long as its
+            // process lives, which in Cursor's panel can be days. Attention
+            // outranks every other state, so one such file would pin the icon
+            // on "!" however busy the other sessions were. Give up on it after
+            // a while; answering the prompt brings the session straight back.
+            if state == .attention, quiet > attentionStale { return nil }
             // Fallback for files written before the pid was recorded.
             if pid == 0, state != .done, quiet > staleAfter { return nil }
             let path = lines.count > 1 ? lines[1] : ""
@@ -405,10 +415,19 @@ final class ClaudeStatus: NSObject, NSMenuDelegate {
             showSessions()
         } else {
             let order: [State] = [.attention, .done, .working]
-            let target = order.lazy.compactMap { st in self.sessions.first { $0.state == st } }.first
-            openInCursor(target?.path ?? "")
-            clearDone()
+            open(order.lazy.compactMap { st in self.sessions.first { $0.state == st } }.first)
         }
+    }
+
+    // Jumping to a session means the user has gone to look, so a "!" has done
+    // its job and goes; answering the prompt brings the session back through
+    // the next hook. The ✓s go too, as they always have.
+    private func open(_ session: Session?) {
+        openInCursor(session?.path ?? "")
+        if let session, session.state == .attention {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(session.id))
+        }
+        clearDone()
     }
 
     private func showSessions() {
@@ -424,7 +443,7 @@ final class ClaudeStatus: NSObject, NSMenuDelegate {
                 }
                 let row = NSMenuItem(title: label, action: #selector(openSession(_:)), keyEquivalent: "")
                 row.target = self
-                row.representedObject = s.path
+                row.representedObject = s
                 menu.addItem(row)
             }
         }
@@ -433,7 +452,7 @@ final class ClaudeStatus: NSObject, NSMenuDelegate {
     }
 
     @objc private func openSession(_ sender: NSMenuItem) {
-        openInCursor(sender.representedObject as? String ?? "")
+        open(sender.representedObject as? Session)
     }
 
     // Opening a folder Cursor already has open just brings that window forward.
@@ -887,6 +906,17 @@ final class HueTrust: NSObject, URLSessionDelegate {
         default: return false
         }
     }
+}
+
+// One Perch at a time: a second copy puts a second set of icons in the bar,
+// both polling the same files. The newer copy wins, so opening a fresh build
+// replaces the one already running instead of sitting beside it.
+let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.robin.perch")
+    .filter { $0.processIdentifier != getpid() }
+others.forEach { $0.terminate() }
+let gone = Date().addingTimeInterval(3)
+while others.contains(where: { !$0.isTerminated }), Date() < gone {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 }
 
 let app = NSApplication.shared
